@@ -92,6 +92,28 @@ type Lexer struct {
 	data []byte
 	pos  int64
 	size int64
+	// memo remembers what searches over data have found, so that a question
+	// asked again — the end of each of many streams, asked once per object —
+	// costs what it cost once. It is allocated on first use; a Lexer that is
+	// reused across a loop over many offsets of one buffer is what lets the
+	// loop share it.
+	memo *scanMemo
+	// searched counts the bytes the keyword searches covered — up to the match
+	// each found, or to where it stopped — so that tests can hold the total to
+	// the size of the buffer. It costs one addition per search.
+	searched int64
+}
+
+// scanMemo is a Lexer's record of its searches; see nextMemo.
+type scanMemo struct {
+	endstream nextMemo // the first valid endstream keyword at or after a position
+}
+
+func (l *Lexer) memos() *scanMemo {
+	if l.memo == nil {
+		l.memo = &scanMemo{}
+	}
+	return l.memo
 }
 
 // NewLexer creates a new Lexer reading from the given data.
