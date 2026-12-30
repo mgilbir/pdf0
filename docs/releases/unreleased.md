@@ -20,6 +20,14 @@ go run golang.org/x/exp/cmd/gorelease@latest -base=v0.9.1
 
 ## Behaviour changes
 
+- An error about a name, keyword, number or hex string longer than 64 bytes
+  quotes its first 64 bytes and gives its length, rather than quoting all of
+  it: an error built once per candidate parse cost the token's length each
+  time.
+- A `syntax.Lexer` that reads a name or hex string longer than 64 bytes at an
+  offset it has read before returns the same `Token.Value` slice as the first
+  time. A token's value was never meant to be modified; now it must not be.
+
 ## Added
 
 - `syntax.StreamCopier`, set as `Parser.Streams`, defers the copy of the
@@ -46,3 +54,15 @@ go run golang.org/x/exp/cmd/gorelease@latest -base=v0.9.1
   the first byte it cannot hold, so each is scanned once. Comments, hex
   strings and the 1 MiB bound on the space between tokens read exactly as
   before.
+- `Read` no longer takes time or memory in the square of the file when the
+  parses it makes from many offsets all reach one long name, keyword, number or
+  hex string, or many points inside one: each scanned the token to its end,
+  copied and converted it, and quoted it whole in its error. Two thousand
+  "trailer" keywords before a 1 MB keyword took 43 s; an object stream whose
+  index points 20,000 objects into one 1 MB number ran past 30 s, and one
+  whose objects are all one 1 MB name past 512 MiB. The end of a long token is
+  now found once, a long name or hex string read again at the same offset is
+  not rebuilt, a long number is converted from its significant digits with
+  the same result to the bit, and an object stream's objects are parsed
+  through one lexer. Indirect `/Length` values are also resolved once per
+  length object.

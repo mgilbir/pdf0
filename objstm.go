@@ -226,10 +226,15 @@ func (d *Document) closeObjStm(data []byte) {
 }
 
 // parseObjStmObject parses the object at offset off of a container's data,
-// charging the meter for what it builds. overBudget reports that the meter
-// ran out: the container must not be read further.
-func (d *Document) parseObjStmObject(data []byte, off int64) (obj object.Object, overBudget bool, err error) {
-	parser := syntax.NewParser(data)
+// through lx, a lexer over that data that every object of the container
+// shares, charging the meter for what it builds. overBudget reports that the
+// meter ran out: the container must not be read further.
+//
+// The lexer is shared because the container's index is the file's to write:
+// its offsets can all point into one long token, and each parse would then
+// scan it again. A shared lexer scans it once (syntax.Lexer's memo).
+func (d *Document) parseObjStmObject(lx *syntax.Lexer, off int64) (obj object.Object, overBudget bool, err error) {
+	parser := syntax.NewParserFromLexer(lx)
 	parser.Budget = d.objStmMeter()
 	parser.SetOffset(off)
 	obj, err = parser.ParseObject()
@@ -273,6 +278,7 @@ func (d *Document) materializeScannedObjStms(cancel core.Canceler) error {
 		if !ok {
 			continue
 		}
+		lx := syntax.NewLexer(data)
 		for _, ie := range index {
 			d.source.note(ie.Number)
 			if ie.Number <= 0 {
@@ -281,7 +287,7 @@ func (d *Document) materializeScannedObjStms(cancel core.Canceler) error {
 			if _, exists := d.Objects[ie.Number]; exists {
 				continue
 			}
-			obj, overBudget, err := d.parseObjStmObject(data, int64(first+ie.Offset))
+			obj, overBudget, err := d.parseObjStmObject(lx, int64(first+ie.Offset))
 			if overBudget {
 				d.objStmSkipped(cnum, core.ReasonLimit, limitObjStmTotal, fmt.Sprintf("its objects would take what this read materialises from object streams past the %s-byte budget for one read", core.LimitBound(d.lim().ObjectStreamBytes, core.DefaultMaxObjectStreamBytes)))
 				break
@@ -366,6 +372,7 @@ func (d *Document) loadCompressedObjects(cancel core.Canceler, table *XRefTable)
 		}
 		sort.Ints(objNums) // deterministic: the fatal mismatch, if any, is the same every run
 		broken := false
+		lx := syntax.NewLexer(data)
 		for _, num := range objNums {
 			entry := table.Entries[num]
 			idx := entry.IndexInStream
@@ -377,7 +384,7 @@ func (d *Document) loadCompressedObjects(cancel core.Canceler, table *XRefTable)
 			if ie.Number != num {
 				return fmt.Errorf("object %d: object stream %d index %d holds object %d", num, containerNum, idx, ie.Number)
 			}
-			obj, overBudget, err := d.parseObjStmObject(data, int64(first+ie.Offset))
+			obj, overBudget, err := d.parseObjStmObject(lx, int64(first+ie.Offset))
 			if overBudget {
 				d.objStmSkipped(containerNum, core.ReasonLimit, limitObjStmTotal, fmt.Sprintf("its objects would take what this read materialises from object streams past the %s-byte budget for one read", core.LimitBound(d.lim().ObjectStreamBytes, core.DefaultMaxObjectStreamBytes)))
 				break

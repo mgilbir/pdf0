@@ -27,11 +27,12 @@ import "slices"
 // covers. Adjacent spans are merged, so a question crosses at most one empty
 // span before it reaches a match, the window's end, or unsearched bytes.
 //
-// Questions asked in ascending order, as the loops that parse a file object by
-// object ask them, append to the span list; one asked out of order inserts,
-// moving the spans after it.
+// The spans are kept in a list of sorted chunks (spanList), so that a question
+// asked out of order — an object stream's index lists its offsets in whatever
+// order the file chose — inserts at the cost of one chunk, not of every span
+// after it.
 type nextMemo struct {
-	spans []nextSpan
+	spans spanList
 }
 
 type nextSpan struct {
@@ -45,15 +46,9 @@ type nextSpan struct {
 // limit to decide whether a match starting before limit is one.
 func (m *nextMemo) find(y, w int64, search func(from, limit int64) int64) int64 {
 	for y < w {
-		// i is the first span starting after y; the one before it may hold y.
-		i, _ := slices.BinarySearchFunc(m.spans, y, func(s nextSpan, y int64) int {
-			if s.lo <= y {
-				return -1
-			}
-			return 1
-		})
-		if i > 0 {
-			s := m.spans[i-1]
+		// at is the first span starting after y; the one before it may hold y.
+		at := m.spans.upper(y)
+		if s := m.spans.before(at); s != nil {
 			if s.match && y <= s.hi {
 				if s.hi < w {
 					return s.hi
@@ -67,36 +62,127 @@ func (m *nextMemo) find(y, w int64, search func(from, limit int64) int64) int64 
 		}
 		// y is unsearched: search up to the window or the next span.
 		limit := w
-		if i < len(m.spans) && m.spans[i].lo < limit {
-			limit = m.spans[i].lo
+		if s := m.spans.after(at); s != nil && s.lo < limit {
+			limit = s.lo
 		}
 		if r := search(y, limit); r >= 0 {
-			m.add(i, nextSpan{lo: y, hi: r, match: true})
+			m.add(at, nextSpan{lo: y, hi: r, match: true})
 			return r
 		}
-		m.add(i, nextSpan{lo: y, hi: limit})
+		m.add(at, nextSpan{lo: y, hi: limit})
 		y = limit
 	}
 	return -1
 }
 
-// add inserts s at index i, where it belongs in order, merging it into the
+// add inserts s at cursor at, where it belongs in order, merging it into the
 // span before it when that one is empty and ends where s begins, and with the
 // span after it when s is empty and ends where that one begins.
-func (m *nextMemo) add(i int, s nextSpan) {
-	if i > 0 {
-		if p := &m.spans[i-1]; !p.match && p.hi == s.lo {
-			p.hi, p.match = s.hi, s.match
-			if !s.match && i < len(m.spans) && m.spans[i].lo == s.hi {
-				m.spans[i].lo = p.lo
-				m.spans = slices.Delete(m.spans, i-1, i)
-			}
-			return
+func (m *nextMemo) add(at spanCursor, s nextSpan) {
+	next := m.spans.after(at)
+	if p := m.spans.before(at); p != nil && !p.match && p.hi == s.lo {
+		p.hi, p.match = s.hi, s.match
+		if !s.match && next != nil && next.lo == s.hi {
+			p.hi, p.match = next.hi, next.match
+			m.spans.removeAfter(at)
 		}
-	}
-	if !s.match && i < len(m.spans) && m.spans[i].lo == s.hi {
-		m.spans[i].lo = s.lo
 		return
 	}
-	m.spans = slices.Insert(m.spans, i, s)
+	if !s.match && next != nil && next.lo == s.hi {
+		next.lo = s.lo
+		return
+	}
+	m.spans.insert(at, s)
+}
+
+// spanList is a sorted sequence of disjoint spans, stored as sorted chunks of
+// at most 2·spanChunk spans each, every chunk non-empty. A cursor names the
+// gap before the span at chunk c, index i; a gap at the end of a chunk is
+// always the end of the last chunk, so the span after a cursor is found in at
+// most one step.
+type spanList struct {
+	chunks [][]nextSpan
+}
+
+const spanChunk = 512
+
+type spanCursor struct{ c, i int }
+
+// upper returns the cursor before the first span whose lo is greater than y.
+func (l *spanList) upper(y int64) spanCursor {
+	if len(l.chunks) == 0 {
+		return spanCursor{}
+	}
+	// The first chunk whose last span starts after y holds that span; when
+	// none does, the cursor is the end.
+	c, _ := slices.BinarySearchFunc(l.chunks, y, func(ch []nextSpan, y int64) int {
+		if ch[len(ch)-1].lo <= y {
+			return -1
+		}
+		return 1
+	})
+	if c == len(l.chunks) {
+		last := len(l.chunks) - 1
+		return spanCursor{last, len(l.chunks[last])}
+	}
+	i, _ := slices.BinarySearchFunc(l.chunks[c], y, func(s nextSpan, y int64) int {
+		if s.lo <= y {
+			return -1
+		}
+		return 1
+	})
+	return spanCursor{c, i}
+}
+
+// before returns the span just before cursor at, or nil.
+func (l *spanList) before(at spanCursor) *nextSpan {
+	switch {
+	case at.i > 0:
+		return &l.chunks[at.c][at.i-1]
+	case at.c > 0:
+		ch := l.chunks[at.c-1]
+		return &ch[len(ch)-1]
+	}
+	return nil
+}
+
+// after returns the span just after cursor at, or nil.
+func (l *spanList) after(at spanCursor) *nextSpan {
+	if at.c < len(l.chunks) && at.i < len(l.chunks[at.c]) {
+		return &l.chunks[at.c][at.i]
+	}
+	return nil
+}
+
+// insert puts s at cursor at, splitting the chunk when it has grown too long.
+func (l *spanList) insert(at spanCursor, s nextSpan) {
+	if len(l.chunks) == 0 {
+		l.chunks = [][]nextSpan{{s}}
+		return
+	}
+	ch := slices.Insert(l.chunks[at.c], at.i, s)
+	if len(ch) <= 2*spanChunk {
+		l.chunks[at.c] = ch
+		return
+	}
+	rest := slices.Clone(ch[spanChunk:])
+	l.chunks[at.c] = ch[:spanChunk:spanChunk]
+	l.chunks = slices.Insert(l.chunks, at.c+1, rest)
+}
+
+// removeAfter deletes the span just after cursor at, which exists.
+func (l *spanList) removeAfter(at spanCursor) {
+	l.chunks[at.c] = slices.Delete(l.chunks[at.c], at.i, at.i+1)
+	if len(l.chunks[at.c]) == 0 {
+		l.chunks = slices.Delete(l.chunks, at.c, at.c+1)
+	}
+}
+
+// all returns the spans in order, for tests.
+func (l *spanList) all() []nextSpan {
+	var out []nextSpan
+	for _, ch := range l.chunks {
+		out = append(out, ch...)
+	}
+	return out
 }

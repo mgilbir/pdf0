@@ -140,3 +140,107 @@ func TestIntegerObjectValue(t *testing.T) {
 	bad("9 0 R")              // reference, not an object definition
 	bad("<< /Length 1 >>")    // not an indirect object at all
 }
+
+// indirectLengthStream is a stream of indirectLengthsFile: its object
+// number, its data, and the object holding its /Length.
+type indirectLengthStream struct {
+	num       int
+	data      string
+	lengthObj int
+}
+
+var indirectLengthStreams = []indirectLengthStream{
+	{4, "abc", 20},
+	{5, "defghij", 21},
+	{6, "klm", 20}, // shares object 20 with stream 4
+	{7, "nopqrstuvwxyz", 22},
+	// Only the true length reads this one whole: a search for endstream
+	// stops inside it.
+	{8, "x endstream yz", 23},
+}
+
+// indirectLengthsFile is a file of the streams above, each /Length an
+// indirect reference to an integer object after them, with its object
+// offsets.
+func indirectLengthsFile() ([]byte, map[int]int) {
+	var buf bytes.Buffer
+	buf.WriteString("%PDF-1.7\n")
+	offsets := map[int]int{}
+	obj := func(num int, body string) {
+		offsets[num] = buf.Len()
+		fmt.Fprintf(&buf, "%d 0 obj\n%s\nendobj\n", num, body)
+	}
+	obj(1, "<< /Type /Catalog /Pages 2 0 R >>")
+	obj(2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>")
+	obj(3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>")
+	for _, s := range indirectLengthStreams {
+		obj(s.num, fmt.Sprintf("<< /Length %d 0 R >>\nstream\n%s\nendstream", s.lengthObj, s.data))
+	}
+	obj(20, "3")
+	obj(21, "7")
+	obj(22, "13")
+	obj(23, "14")
+	xref := buf.Len()
+	fmt.Fprintf(&buf, "xref\n0 24\n0000000000 65535 f \n")
+	for num := 1; num <= 23; num++ {
+		if off, ok := offsets[num]; ok {
+			fmt.Fprintf(&buf, "%010d 00000 n \n", off)
+		} else {
+			fmt.Fprintf(&buf, "0000000000 00000 f \n")
+		}
+	}
+	fmt.Fprintf(&buf, "trailer\n<< /Size 24 /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n", xref)
+	return buf.Bytes(), offsets
+}
+
+// TestIndirectLengthsAreResolvedPerObject: Read resolves an indirect /Length
+// once per length object and keeps the answer, so streams that name different
+// length objects must each get their own, and streams that share one the same.
+// A wrong length shows in the length the file record keeps for each stream,
+// and in the data of the stream that only its true length reads whole.
+func TestIndirectLengthsAreResolvedPerObject(t *testing.T) {
+	raw, offsets := indirectLengthsFile()
+	doc, err := Read(bytes.NewReader(raw), int64(len(raw)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range indirectLengthStreams {
+		st, ok := doc.Objects[s.num].Value.(*object.Stream)
+		if !ok || string(st.Data) != s.data {
+			t.Fatalf("stream %d = %v, want data %q", s.num, doc.Objects[s.num].Value, s.data)
+		}
+		sf := doc.source.streams[int64(offsets[s.num])]
+		if !sf.lengthOK || sf.length != int64(len(s.data)) {
+			t.Fatalf("stream %d: the record has /Length %d (resolved %v), want %d", s.num, sf.length, sf.lengthOK, len(s.data))
+		}
+	}
+}
+
+// TestSignedFileStateReadsIndirectLengths: signature verification reads each
+// revision's objects again, through a lexer that its parses share and a second
+// one for the indirect /Length values looked up mid-object. Each stream reads
+// as Read read it, by its true length.
+func TestSignedFileStateReadsIndirectLengths(t *testing.T) {
+	raw, _ := indirectLengthsFile()
+	doc, err := Read(bytes.NewReader(raw), int64(len(raw)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := doc.signedFile(doc.canceler())
+	if f.final == nil {
+		t.Fatal("no final revision state")
+	}
+	for _, s := range indirectLengthStreams {
+		o, err := f.final.Object(s.num)
+		if err != nil {
+			t.Fatalf("stream %d: %v", s.num, err)
+		}
+		st, ok := o.(*object.Stream)
+		if !ok || string(st.Data) != s.data {
+			t.Fatalf("stream %d = %v, want data %q", s.num, o, s.data)
+		}
+		if got := st.Dict.Get("Length"); got != (object.IndirectRef{Number: s.lengthObj}) {
+			t.Fatalf("stream %d: /Length %v", s.num, got)
+		}
+	}
+}

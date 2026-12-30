@@ -75,6 +75,9 @@ func (t TokenType) String() string {
 }
 
 // Token represents a single lexer token.
+//
+// Its Value must not be modified: a Lexer that reads a long name or hex string
+// again at the same offset returns the same slice (longtoken.go).
 type Token struct {
 	Type   TokenType
 	Value  []byte // the token's value (decoded, for strings and names)
@@ -102,12 +105,21 @@ type Lexer struct {
 	// each found, or to where it stopped — so that tests can hold the total to
 	// the size of the buffer. It costs one addition per search.
 	searched int64
+	// long keeps what reading a long name or hexadecimal string produced, by
+	// offset, so that the parses that reach it from many candidate offsets
+	// share one value instead of each rebuilding it (longtoken.go). It is
+	// allocated on first use.
+	long map[int64]*longTok
 }
 
 // scanMemo is a Lexer's record of its searches; see nextMemo.
 type scanMemo struct {
 	endstream nextMemo // the first valid endstream keyword at or after a position
 	eol       nextMemo // the first end-of-line byte at or after a position
+	regular   nextMemo // the first byte that is not a regular character
+	number    nextMemo // the first byte that is neither a digit nor '.'
+	dot       nextMemo // the first '.'
+	nonzero   nextMemo // the first digit other than '0'
 }
 
 func (l *Lexer) memos() *scanMemo {
@@ -414,7 +426,19 @@ func (l *Lexer) scanLiteralString(offset int64) (Token, error) {
 // file parsed object by object reaches a '<' with no '>' from every object
 // after it: that was quadratic. A scan that stops at the first byte no hex
 // string can hold never crosses another '<', so no byte is scanned twice.
+//
+// A long one is kept, so that the parses that reach it from many candidate
+// offsets decode it once (longtoken.go).
 func (l *Lexer) scanHexString(offset int64) (Token, error) {
+	if tok, err, ok := l.cached(offset); ok {
+		return tok, err
+	}
+	tok, err := l.readHexString(offset)
+	l.keep(offset, tok, err)
+	return tok, err
+}
+
+func (l *Lexer) readHexString(offset int64) (Token, error) {
 	start := int(l.pos) + 1 // past '<'
 	end := start
 	for ; end < len(l.data) && l.data[end] != '>'; end++ {
@@ -470,50 +494,45 @@ func hexVal(b byte) (byte, error) {
 // scanName scans a PDF name token, expanding #xx escapes through the shared
 // decoder (decode.go).
 func (l *Lexer) scanName(offset int64) (Token, error) {
-	l.advance() // consume '/'
-	start := l.pos
-	for !l.atEnd() && IsRegular(l.peek()) {
-		l.advance()
+	if tok, err, ok := l.cached(offset); ok {
+		return tok, err
 	}
+	start := offset + 1 // past '/'
+	l.pos = l.runEnd(start, classRegular)
 	raw := l.data[start:l.pos]
 	value, err := DecodeName(raw)
 	if err != nil {
-		return Token{}, fmt.Errorf("%w at offset %d", err, offset)
+		err = fmt.Errorf("%w at offset %d", err, offset)
+		l.keep(offset, Token{}, err)
+		return Token{}, err
 	}
 	if len(value) > 0 && &value[0] == &raw[0] {
 		value = append([]byte(nil), raw...) // a token's Value never aliases the source
 	}
-	return Token{Type: TokenName, Value: value, Offset: offset}, nil
+	tok := Token{Type: TokenName, Value: value, Offset: offset}
+	l.keep(offset, tok, nil)
+	return tok, nil
 }
 
 // scanNumber scans an integer or real number token.
 func (l *Lexer) scanNumber(offset int64) (Token, error) {
 	start := l.pos
+	i := start
+	if c := l.data[i]; c == '+' || c == '-' {
+		i++
+	}
+	end := l.runEnd(i, classNumber)
+	// A second '.' would silently split "1.2.3" into two reals, changing
+	// element counts; it is a malformed number. The lexer is left on it.
 	isReal := false
-
-	if l.peek() == '+' || l.peek() == '-' {
-		l.advance()
-	}
-
-	for !l.atEnd() {
-		b := l.peek()
-		if b == '.' {
-			if isReal {
-				// A second '.' would silently split "1.2.3" into two reals,
-				// changing element counts; it is a malformed number.
-				return Token{}, fmt.Errorf("malformed number with multiple '.' at offset %d", offset)
-			}
-			isReal = true
-			l.advance()
-			continue
+	if d := l.dotIn(i, end); d >= 0 {
+		if d2 := l.dotIn(d+1, end); d2 >= 0 {
+			l.pos = d2
+			return Token{}, fmt.Errorf("malformed number with multiple '.' at offset %d", offset)
 		}
-		if b >= '0' && b <= '9' {
-			l.advance()
-			continue
-		}
-		break
+		isReal = true
 	}
-
+	l.pos = end
 	value := l.data[start:l.pos]
 	if isReal {
 		return Token{Type: TokenReal, Value: value, Offset: offset}, nil
@@ -524,33 +543,32 @@ func (l *Lexer) scanNumber(offset int64) (Token, error) {
 // scanKeyword scans a keyword token (regular characters until whitespace/delimiter).
 func (l *Lexer) scanKeyword(offset int64) (Token, error) {
 	start := l.pos
-	for !l.atEnd() && IsRegular(l.peek()) {
-		l.advance()
-	}
-
-	word := string(l.data[start:l.pos])
-	switch word {
+	l.pos = l.runEnd(start, classRegular)
+	word := l.data[start:l.pos]
+	var typ TokenType
+	switch string(word) {
 	case "true", "false":
-		return Token{Type: TokenBoolean, Value: l.data[start:l.pos], Offset: offset}, nil
+		typ = TokenBoolean
 	case "null":
-		return Token{Type: TokenNull, Value: l.data[start:l.pos], Offset: offset}, nil
+		typ = TokenNull
 	case "obj":
-		return Token{Type: TokenObj, Value: l.data[start:l.pos], Offset: offset}, nil
+		typ = TokenObj
 	case "endobj":
-		return Token{Type: TokenEndObj, Value: l.data[start:l.pos], Offset: offset}, nil
+		typ = TokenEndObj
 	case "stream":
-		return Token{Type: TokenStream, Value: l.data[start:l.pos], Offset: offset}, nil
+		typ = TokenStream
 	case "endstream":
-		return Token{Type: TokenEndStream, Value: l.data[start:l.pos], Offset: offset}, nil
+		typ = TokenEndStream
 	case "R":
-		return Token{Type: TokenRef, Value: l.data[start:l.pos], Offset: offset}, nil
+		typ = TokenRef
 	case "xref":
-		return Token{Type: TokenXref, Value: l.data[start:l.pos], Offset: offset}, nil
+		typ = TokenXref
 	case "trailer":
-		return Token{Type: TokenTrailer, Value: l.data[start:l.pos], Offset: offset}, nil
+		typ = TokenTrailer
 	case "startxref":
-		return Token{Type: TokenStartXref, Value: l.data[start:l.pos], Offset: offset}, nil
+		typ = TokenStartXref
 	default:
-		return Token{}, fmt.Errorf("unknown keyword %q at offset %d", word, offset)
+		return Token{}, fmt.Errorf("unknown keyword %s at offset %d", quoteToken(word), offset)
 	}
+	return Token{Type: typ, Value: word, Offset: offset}, nil
 }

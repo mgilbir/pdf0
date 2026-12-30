@@ -226,6 +226,12 @@ type revisionState struct {
 	objs map[int]stateObject
 	// objStms memoizes decoded object streams by container number.
 	objStms map[int]*decodedObjStm
+	// lx and lenLx are the lexers every parse of this state's bytes shares,
+	// so that what one parse has scanned another does not scan again
+	// (syntax.Lexer's memo): one for objects, and one for the indirect
+	// /Length values a parse looks up while it is mid-object, which therefore
+	// never moves the lexer under that parse. Allocated on first use.
+	lx, lenLx *syntax.Lexer
 }
 
 type stateObject struct {
@@ -238,6 +244,7 @@ type decodedObjStm struct {
 	index []objStmEntry
 	first int
 	err   error
+	lx    *syntax.Lexer // over data, shared by the container's objects
 }
 
 // Trailer implements core.ObjectReader.
@@ -295,7 +302,10 @@ func (s *revisionState) load(num int) (object.Object, error) {
 	if ie.Number != num {
 		return nil, fmt.Errorf("object stream %d index %d holds object %d", e.StreamObjNum, e.IndexInStream, ie.Number)
 	}
-	p := syntax.NewParser(c.data)
+	if c.lx == nil {
+		c.lx = syntax.NewLexer(c.data)
+	}
+	p := syntax.NewParserFromLexer(c.lx)
 	p.Budget = &s.f.objStmLeft
 	p.SetOffset(int64(c.first + ie.Offset))
 	return p.ParseObject()
@@ -333,17 +343,18 @@ func (s *revisionState) parseAt(off int64) (*object.IndirectObject, error) {
 	if off < 0 || off >= size {
 		return nil, nil
 	}
-	lx := syntax.NewLexer(s.data)
-	lx.SetPosition(off)
-	p := syntax.NewParserFromLexer(lx)
+	if s.lx == nil {
+		s.lx, s.lenLx = syntax.NewLexer(s.data), syntax.NewLexer(s.data)
+	}
+	s.lx.SetPosition(off)
+	p := syntax.NewParserFromLexer(s.lx)
 	p.ResolveLength = func(ref object.IndirectRef) (int64, bool) {
 		le, ok := s.table.Entries[ref.Number]
 		if !ok || le.Compressed || le.Offset < 0 || le.Offset >= size {
 			return 0, false
 		}
-		llx := syntax.NewLexer(s.data)
-		llx.SetPosition(le.Offset)
-		return syntax.NewParserFromLexer(llx).IntegerObjectValue()
+		s.lenLx.SetPosition(le.Offset)
+		return syntax.NewParserFromLexer(s.lenLx).IntegerObjectValue()
 	}
 	return p.ParseIndirectObject()
 }
