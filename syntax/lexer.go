@@ -107,6 +107,7 @@ type Lexer struct {
 // scanMemo is a Lexer's record of its searches; see nextMemo.
 type scanMemo struct {
 	endstream nextMemo // the first valid endstream keyword at or after a position
+	eol       nextMemo // the first end-of-line byte at or after a position
 }
 
 func (l *Lexer) memos() *scanMemo {
@@ -301,22 +302,40 @@ func (l *Lexer) skipWhitespaceAndComments() bool {
 			continue
 		}
 		if b == '%' {
-			// Skip comment to end of line (bounded: a "comment" that runs past
-			// the gap limit with no newline is binary data, not a real comment).
-			for !l.atEnd() {
-				if l.pos-start > maxTokenGap {
-					return false
-				}
-				c := l.advance()
-				if c == '\r' || c == '\n' {
-					break
-				}
+			// Skip the comment to the end of its line, bounded: a "comment"
+			// that runs past the gap limit with no newline is binary data, not
+			// a real comment. The end of the line comes from the memo, since a
+			// line is a comment for every '%' on it: parsing a file object by
+			// object, one long line of "%" text is reached from as many
+			// objects as start in it, and scanning it from each was quadratic.
+			// The window is the gap limit, so no single call reads further than
+			// the byte-by-byte scan did, and it stops in the same place.
+			w := min(start+maxTokenGap+1, l.size)
+			e := l.memos().eol.find(l.pos, w, l.searchEOL)
+			switch {
+			case e >= 0:
+				l.pos = e + 1
+			case w < l.size:
+				l.pos = start + maxTokenGap + 1
+				return false
+			default:
+				l.pos = l.size // the comment runs to the end of the input
 			}
 			continue
 		}
 		break
 	}
 	return true
+}
+
+// searchEOL returns the offset of the first CR or LF in [from, limit), or -1.
+func (l *Lexer) searchEOL(from, limit int64) int64 {
+	if i := bytes.IndexAny(l.data[from:limit], "\r\n"); i >= 0 {
+		l.searched += int64(i)
+		return from + int64(i)
+	}
+	l.searched += limit - from
+	return -1
 }
 
 // NextToken returns the next token from the input.
@@ -388,18 +407,30 @@ func (l *Lexer) scanLiteralString(offset int64) (Token, error) {
 // scanHexString scans a hex-encoded string <...>, through the shared decoder
 // (decode.go). A byte that is neither a hex digit nor white space makes the
 // string invalid: the object lexer is strict where the content lexer is not.
+//
+// The scan stops at the first such byte rather than looking for the '>' first.
+// The answer is the same: a string with one is invalid wherever its '>' is.
+// But a search for '>' runs to the end of the file when there is none, and a
+// file parsed object by object reaches a '<' with no '>' from every object
+// after it: that was quadratic. A scan that stops at the first byte no hex
+// string can hold never crosses another '<', so no byte is scanned twice.
 func (l *Lexer) scanHexString(offset int64) (Token, error) {
 	start := int(l.pos) + 1 // past '<'
-	rel := bytes.IndexByte(l.data[start:], '>')
-	if rel < 0 {
+	end := start
+	for ; end < len(l.data) && l.data[end] != '>'; end++ {
+		if _, isHex := hexDigitValue(l.data[end]); !isHex && !IsWhitespace(l.data[end]) {
+			l.searched += int64(end - start)
+			l.pos = int64(end)
+			return Token{}, fmt.Errorf("invalid hex string at offset %d: a byte that is neither a hex digit nor white space", offset)
+		}
+	}
+	l.searched += int64(end - start)
+	if end >= len(l.data) {
 		l.pos = int64(len(l.data))
 		return Token{}, fmt.Errorf("unterminated hex string starting at offset %d", offset)
 	}
-	l.pos = int64(start + rel + 1)
-	decoded, ok := DecodeHexString(l.data[start : start+rel])
-	if !ok {
-		return Token{}, fmt.Errorf("invalid hex string at offset %d: a byte that is neither a hex digit nor white space", offset)
-	}
+	l.pos = int64(end + 1)
+	decoded, _ := DecodeHexString(l.data[start:end]) // every byte is a digit or white space
 	return Token{Type: TokenString, Value: decoded, Offset: offset}, nil
 }
 
