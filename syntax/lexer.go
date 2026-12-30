@@ -77,7 +77,10 @@ func (t TokenType) String() string {
 // Token represents a single lexer token.
 //
 // Its Value must not be modified: a Lexer that reads a long name or hex string
-// again at the same offset returns the same slice (longtoken.go).
+// again at the same offset returns the same slice (longtoken.go), and the
+// value of a literal string inside a long one it has read is a stretch of that
+// one's decoded bytes (litregion.go). Such a value's capacity ends with it, so
+// an append to it copies.
 type Token struct {
 	Type   TokenType
 	Value  []byte // the token's value (decoded, for strings and names)
@@ -110,6 +113,10 @@ type Lexer struct {
 	// share one value instead of each rebuilding it (longtoken.go). It is
 	// allocated on first use.
 	long map[int64]*longTok
+	// lits is the index of the long literal strings read so far, so that a
+	// string that starts inside one is read from it rather than again
+	// (litregion.go). It is allocated on first use.
+	lits *litIndex
 }
 
 // scanMemo is a Lexer's record of its searches; see nextMemo.
@@ -405,14 +412,32 @@ func (l *Lexer) scanToken() (Token, error) {
 }
 
 // scanLiteralString scans a parenthesized string with balanced parens and
-// escapes, through the shared decoder (decode.go).
+// escapes, through the shared decoder (decode.go). One that starts inside a
+// long string this lexer has read, or that is long itself, is read through the
+// index of long strings (litregion.go), which gives the same token.
 func (l *Lexer) scanLiteralString(offset int64) (Token, error) {
-	value, end, ok := DecodeLiteralString(l.data, int(l.pos))
+	var value []byte
+	var end int64
+	var ok bool
+	if r := l.lits.region(offset); r != nil {
+		value, end, ok = l.lits.read(r, offset)
+	} else {
+		out := make([]byte, 0, 16)
+		e, t, within := scanLiteral(l.data, int(offset), &out, int(litDirect))
+		if within {
+			value, end, ok = out, int64(e), t
+		} else {
+			if l.lits == nil {
+				l.lits = newLitIndex(l.data)
+			}
+			value, end, ok = l.lits.read(l.lits.build(offset), offset)
+		}
+	}
 	if !ok {
 		l.pos = int64(len(l.data))
 		return Token{}, fmt.Errorf("unterminated literal string starting at offset %d", offset)
 	}
-	l.pos = int64(end)
+	l.pos = end
 	return Token{Type: TokenString, Value: value, Offset: offset}, nil
 }
 
