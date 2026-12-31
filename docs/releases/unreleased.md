@@ -37,3 +37,12 @@ go run golang.org/x/exp/cmd/gorelease@latest -base=v0.9.1
   searched once, and streams whose data overlaps share one copy of it. What
   each stream holds is unchanged. Objects are also read in file order, so a
   broken cross-reference table reports the same error on every read.
+- `Read` no longer takes time in the square of the file to rebuild a damaged
+  cross-reference table when the "trailer" keywords or object headers it
+  parses from all run into one line of comment, or into a `<` that never
+  meets its `>`: every parse scanned it again. On inputs of 100,000 or
+  200,000 such keywords this took between 84 s and 170 s. The end of a
+  comment's line is now remembered, and a hex string is scanned only up to
+  the first byte it cannot hold, so each is scanned once. Comments, hex
+  strings and the 1 MiB bound on the space between tokens read exactly as
+  before.

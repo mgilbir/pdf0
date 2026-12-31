@@ -641,6 +641,10 @@ func rebuildXRefByScan(data []byte) *XRefTable {
 func findTrailerByScan(data []byte) (*object.Dictionary, int64) {
 	var best *object.Dictionary
 	bestAt := int64(-1)
+	// One lexer for every candidate, so that its memo of searches is shared:
+	// a parse from one "trailer" can scan bytes that the parses from the
+	// keywords after it scan again (syntax.nextMemo).
+	lx := syntax.NewLexer(data)
 	for i := 0; ; {
 		j := bytes.Index(data[i:], []byte("trailer"))
 		if j < 0 {
@@ -654,7 +658,6 @@ func findTrailerByScan(data []byte) (*object.Dictionary, int64) {
 		if pos+7 < len(data) && !syntax.IsWhitespace(data[pos+7]) && !syntax.IsDelimiter(data[pos+7]) {
 			continue
 		}
-		lx := syntax.NewLexer(data)
 		lx.SetPosition(int64(pos + 7))
 		dict, err := syntax.NewParserFromLexer(lx).ParseObject()
 		if err != nil {
