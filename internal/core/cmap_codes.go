@@ -34,7 +34,12 @@ type FontCodes struct {
 // that LoadCMap refuses still declares its own codespace ranges, to which the
 // named parent's are added. Either is enough to cut codes, though not to map
 // them to CIDs, and the returned value is not a CMap a caller could ask for
-// CIDs.
+// CIDs. An embedded CMap with more than maxCodespaceRanges codespace ranges
+// gives no cutter, as it gives LoadCMap no CMap: every code consults every
+// range, and 65,536 of them made one page's text take 40 seconds.
+//
+// The cutter charges the run's work meter for what it cuts, like LoadCMap's
+// CMap does.
 //
 // Cutting a code is not a skipped check, so the returned cutter never records
 // the "codes left to a CMap not carried" trip LoadCMap's CMap records when a
@@ -46,7 +51,9 @@ func LoadFontCodes(doc View, fontDict *object.Dictionary) (FontCodes, bool) {
 		// CMap's codespace is carried, so cutting its codes is not a skip, and
 		// LoadCMap would report the missing code-to-CID data as one.
 		if e == "Identity-H" || e == "Identity-V" {
-			return FontCodes{cmap: IdentityCMap()}, true
+			c := IdentityCMap()
+			c.cancel = doc.Cancel
+			return FontCodes{cmap: c}, true
 		}
 		ranges, ok := predefinedCodespaces[string(e)]
 		if !ok {
@@ -54,7 +61,7 @@ func LoadFontCodes(doc View, fontDict *object.Dictionary) (FontCodes, bool) {
 		}
 		name := string(e)
 		uni := strings.HasPrefix(name, "Uni") && (strings.Contains(name, "-UCS2-") || strings.Contains(name, "-UTF16-"))
-		return FontCodes{cmap: &CMap{codespace: ranges}, unicode: uni}, true
+		return FontCodes{cmap: &CMap{codespace: ranges, cancel: doc.Cancel}, unicode: uni}, true
 	case *object.Stream:
 		if c, r := LoadCMap(doc, fontDict); r == ReasonOK {
 			c.onUnknown = nil
@@ -67,11 +74,13 @@ func LoadFontCodes(doc View, fontDict *object.Dictionary) (FontCodes, bool) {
 		}
 		// The codespace ranges alone, read by the same token-level CMap
 		// reader, plus those of the CMap it names as its base.
-		c := &CMap{}
+		c := &CMap{cancel: doc.Cancel}
+		over := false
 		scanCMap(doc.Cancel, data, cmapVisitor{
 			codespace: func(lo, hi cmapCode) bool {
 				c.codespace = append(c.codespace, codespaceRange{bytes: lo.n, lo: lo.v, hi: hi.v})
-				return len(c.codespace) <= maxCMapEntries
+				over = len(c.codespace) > maxCodespaceRanges
+				return !over
 			},
 			useCMap: func(name string) {
 				c.codespace = append(c.codespace, predefinedCodespaces[name]...)
@@ -80,7 +89,7 @@ func LoadFontCodes(doc View, fontDict *object.Dictionary) (FontCodes, bool) {
 		if parent, ok := doc.ResolveName(e.Dict.Get("UseCMap")); ok {
 			c.codespace = append(c.codespace, predefinedCodespaces[string(parent)]...)
 		}
-		if len(c.codespace) == 0 {
+		if over || len(c.codespace) == 0 {
 			return FontCodes{}, false
 		}
 		return FontCodes{cmap: c}, true

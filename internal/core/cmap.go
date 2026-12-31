@@ -34,7 +34,9 @@ import (
 // maxCodespaceRanges bounds the codespace ranges, which are consulted for
 // every code a string is cut into. ISO 32000-2 9.7.6.2 allows at most 100 in
 // one begincodespacerange section, and real CMaps have a handful; a CMap with
-// more is refused like one past maxCMapEntries.
+// more is refused like one past maxCMapEntries, by every reader of codespace
+// ranges (parseCMap, and LoadFontCodes for a CMap parseCMap refused), and the
+// reading stops at the first range past the bound.
 const (
 	maxCMapEntries     = 1 << 16
 	maxCMapRangeSpan   = 1 << 16
@@ -531,6 +533,9 @@ func parseCMap(cancel Canceler, data []byte) (*CMap, []string, Reason) {
 	scanCMap(cancel, data, cmapVisitor{
 		codespace: func(lo, hi cmapCode) bool {
 			c.codespace = append(c.codespace, codespaceRange{bytes: lo.n, lo: lo.v, hi: hi.v})
+			if len(c.codespace) > maxCodespaceRanges {
+				over = true
+			}
 			return within()
 		},
 		cidRange: func(lo, hi cmapCode, cid int) bool {
@@ -567,9 +572,6 @@ func parseCMap(cancel Canceler, data []byte) (*CMap, []string, Reason) {
 		},
 		useCMap: func(name string) { uses = append(uses, name) },
 	})
-	if len(c.codespace) > maxCodespaceRanges {
-		over = true
-	}
 	if over {
 		return nil, nil, ReasonLimit
 	}

@@ -31,6 +31,10 @@ go run golang.org/x/exp/cmd/gorelease@latest -base=v0.9.1
   ends with it, so an append to it copies, but a token's value, never meant to
   be modified, now must not be. The `object.String` values `Read` builds
   share bytes in the same way.
+- Text in a Type 0 font whose embedded CMap declares more than 256 codespace
+  ranges is cut into two-byte codes, as for a font whose CMap declares none.
+  Such a CMap was already refused for its code-to-CID mapping; the code
+  cutter that text extraction falls back to now refuses it too.
 
 ## Added
 
@@ -87,3 +91,10 @@ go run golang.org/x/exp/cmd/gorelease@latest -base=v0.9.1
   so the image fails with the budget error (as an `ExtractedImage.Note`)
   after work bounded like its pixel work. Images within the budget decode
   as before.
+- Extracting text no longer takes time in the product of a string's length
+  and its font's codespace ranges when the font's embedded CMap declares
+  tens of thousands of them: every code was cut through all of them, and a
+  page of 100,000 codes under 65,536 ranges took 40 s. The code cutter text
+  extraction falls back to for a refused CMap now holds the same bound of 256
+  ranges that refused it, and every cutter charges the run's work meter for
+  what it cuts.
