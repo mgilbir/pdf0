@@ -125,6 +125,7 @@ var recursionAllowlist = map[string]string{
 	"github.com/mgilbir/pdf0/internal/core.evalType3":        "through evalFunctionDepth, which compares depth to maxFunctionDepth",
 	"github.com/mgilbir/pdf0.(*Document).checkUncoloredForm": "through checkUncoloredXObject, which compares depth to maxUncoloredFormDepth",
 	"github.com/mgilbir/pdf0.(*pageImporter).refDropsOut":    "through dropsOutAt, which calls Descend with the depth",
+	"github.com/mgilbir/pdf0.(*Document).formAddsNothing":    "through silentForm, which compares depth to maxTextFormDepth",
 
 	"github.com/mgilbir/pdf0/internal/core.(*resolvedEqual).values": "through resolvedEqual.equal, which compares depth to maxResolvedEqualDepth",
 	"github.com/mgilbir/pdf0/internal/core.(*resolvedEqual).dicts":  "through resolvedEqual.equal, which compares depth to maxResolvedEqualDepth",
