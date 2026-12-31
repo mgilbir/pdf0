@@ -37,6 +37,18 @@ type mqDecoder struct {
 	bp, end           int
 	chigh, clow, a, c uint32
 	ct                int
+	// ints counts the decisions integer decoding (decodeInt, decodeIAID) has
+	// taken since the last unpaid: the coded work no declared bitmap pays for.
+	ints int64
+}
+
+// unpaid returns the integer decisions taken since it was last called. Adaptive
+// contexts make a decision cost almost nothing of the input, and past the end
+// of the data none, so it is work that only a budget bounds.
+func (d *mqDecoder) unpaid() int64 {
+	n := d.ints
+	d.ints = 0
+	return n
 }
 
 func newMQDecoder(data []byte, start, end int) *mqDecoder {

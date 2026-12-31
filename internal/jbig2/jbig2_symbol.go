@@ -21,6 +21,7 @@ func decodeInt(dec *mqDecoder, cx []mqState) (value int, ok bool) {
 	prev := 1
 	readBits := func(n int) int {
 		v := 0
+		dec.ints += int64(n)
 		for i := 0; i < n; i++ {
 			bit := dec.decode(cx, prev)
 			if prev < 256 {
@@ -60,6 +61,7 @@ func decodeInt(dec *mqDecoder, cx []mqState) (value int, ok bool) {
 // decodeIAID decodes a symbol ID of codeLen bits (Annex A.3).
 func decodeIAID(dec *mqDecoder, cx []mqState, codeLen int) int {
 	prev := 1
+	dec.ints += int64(codeLen)
 	for i := 0; i < codeLen; i++ {
 		bit := dec.decode(cx, prev)
 		prev = (prev << 1) | bit
@@ -175,6 +177,9 @@ func (d *jbig2Decoder) readSymbolDict(seg jbSegment) error {
 
 	hcHeight := 0
 	for len(newSyms) < int(numNew) {
+		if err := d.settle(dec); err != nil {
+			return err
+		}
 		dh, _ := decodeInt(dec, iadh)
 		hcHeight += dh
 		if hcHeight <= 0 || hcHeight > 1<<16 {
@@ -241,6 +246,9 @@ func (d *jbig2Decoder) readSymbolDict(seg jbSegment) error {
 	cur := 0
 	i := 0
 	for i < len(all) && len(exported) < int(numEx) {
+		if err := d.settle(dec); err != nil {
+			return err
+		}
 		runLen, ok := decodeInt(dec, iaex)
 		if !ok || runLen < 0 || i+runLen > len(all) {
 			return errJBIG2Unsupported
@@ -361,6 +369,9 @@ func (d *jbig2Decoder) readTextRegion(seg jbSegment) error {
 		curS := firstS
 		first := true
 		for {
+			if err := d.settle(dec); err != nil {
+				return err
+			}
 			if !first {
 				ids, ok := decodeInt(dec, iads)
 				if !ok {
@@ -449,6 +460,9 @@ func (d *jbig2Decoder) decodeAggregateArith(dec *mqDecoder, c aggCtx, w, height,
 		curS := firstS
 		first := true
 		for {
+			if err := d.settle(dec); err != nil {
+				return nil, err
+			}
 			if !first {
 				ids, ok := decodeInt(dec, c.iads)
 				if !ok {

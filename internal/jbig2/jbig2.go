@@ -56,7 +56,10 @@ type jbBitmap struct {
 //     bit-plane, every symbol or pattern stamped onto a region — is at most
 //     four times maxPixels, and never more than maxJBIG2TotalPixels, so a file
 //     packing many regions, retained dictionaries or symbol instances cannot
-//     exhaust memory or time even though each fits under the per-bitmap cap;
+//     exhaust memory or time even though each fits under the per-bitmap cap.
+//     The integer decoding that loops driven by the data do (see settle) is
+//     charged to the same total, one unit per arithmetic decision or per
+//     Huffman bit read past the end of the data;
 //   - maxJBIG2GrayCells bounds a halftone grid, whose area is amplified by the
 //     bit-plane count and an int-per-cell buffer.
 const (
@@ -117,6 +120,20 @@ func (d *jbig2Decoder) charge(n int64) error {
 	}
 	d.allocPixels += n
 	return nil
+}
+
+// coded is a source of integer work: an MQ decoder or a Huffman reader.
+type coded interface{ unpaid() int64 }
+
+// settle charges the coded work c has done since it was last settled. Every
+// loop whose iteration count comes from the data rather than from a declared,
+// already-charged size — height classes, export runs, strips and instances —
+// settles once per iteration. Each iteration decodes at least one integer, so
+// none runs past the budget however little progress it makes: before this, a
+// symbol dictionary whose export runs were all zero-length, as the MQ decoder
+// yields forever past the end of its data, never finished.
+func (d *jbig2Decoder) settle(c coded) error {
+	return d.charge(c.unpaid())
 }
 
 // newDecoder builds a decoder for a width×height page under a pixel budget of

@@ -79,3 +79,11 @@ go run golang.org/x/exp/cmd/gorelease@latest -base=v0.9.1
   longer than 256 bytes is now read once, and a string that starts inside it
   is answered from that reading, its value a stretch of the same decoded
   bytes; strings are decoded exactly as before.
+- Extracting a JBIG2 image no longer hangs when a symbol dictionary or text
+  region loops without progress: zero-length export runs, height classes
+  with no symbols, or symbol instances placed outside the region, all of
+  which the decoders go on yielding past the end of the coded data. The
+  integer decoding of these loops is now charged to the stream's work budget,
+  so the image fails with the budget error (as an `ExtractedImage.Note`)
+  after work bounded like its pixel work. Images within the budget decode
+  as before.
