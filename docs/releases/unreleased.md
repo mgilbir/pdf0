@@ -106,3 +106,8 @@ go run golang.org/x/exp/cmd/gorelease@latest -base=v0.9.1
   is drawn again; the proof reads each form once, and a form drawn once is
   not read for it at all. Forms that show text are extracted each time they
   are drawn, as before, and the text extracted is unchanged.
+- Extracting images no longer walks the same /XObject dictionary over and
+  over: forms that share one resource dictionary each walked it again, and
+  12,000 forms sharing a dictionary of 12,000 more took 6 s to find no image.
+  A dictionary walked to the end is not walked again; the images found, and
+  their order, are unchanged.

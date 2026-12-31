@@ -275,7 +275,7 @@ func walk(d core.View, yield func(ExtractedImage) bool) {
 	if cat == nil {
 		return
 	}
-	seen := map[int]bool{}
+	seen := &visited{objs: map[int]bool{}, dicts: map[*object.Dictionary]bool{}}
 	for _, pg := range d.Pages(cat.Get("Pages")) {
 		// Per page, on top of the per-image check the yield wrapper applies:
 		// a page whose resources hold no images still costs a resource walk.
@@ -316,7 +316,7 @@ func walk(d core.View, yield func(ExtractedImage) bool) {
 // The subdictionary is one level deep by definition (ISO 32000-2 12.5.5), and
 // only one level is followed. It used to recurse into any dictionary value, so
 // a state dictionary that named itself recursed until the stack overflowed.
-func collectAppearanceImages(d core.View, entry object.Object, seen map[int]bool, yield func(ExtractedImage) bool) bool {
+func collectAppearanceImages(d core.View, entry object.Object, seen *visited, yield func(ExtractedImage) bool) bool {
 	switch v := d.Resolve(entry).(type) {
 	case *object.Stream:
 		return collectAppearanceStream(d, entry, v, seen, yield)
@@ -333,26 +333,51 @@ func collectAppearanceImages(d core.View, entry object.Object, seen map[int]bool
 }
 
 // collectAppearanceStream follows one appearance stream into its resources.
-func collectAppearanceStream(d core.View, ref object.Object, st *object.Stream, seen map[int]bool, yield func(ExtractedImage) bool) bool {
+func collectAppearanceStream(d core.View, ref object.Object, st *object.Stream, seen *visited, yield func(ExtractedImage) bool) bool {
 	if num := object.RefNum(ref); num > 0 {
-		if seen[num] {
+		if seen.objs[num] {
 			return true
 		}
-		seen[num] = true
+		seen.objs[num] = true
 	}
 	return collectImagesFrom(d, d.ResolveDict(st.Dict.Get("Resources")), seen, 1, yield)
+}
+
+// visited is what an image walk has been through: the XObjects, by object
+// number, and the /XObject dictionaries walked to the end.
+type visited struct {
+	objs  map[int]bool
+	dicts map[*object.Dictionary]bool
 }
 
 // collectImagesFrom walks a resource dictionary's /XObject entries, extracting
 // image XObjects and recursing into form XObjects' own resources. seen guards
 // against revisiting a shared or self-referential XObject; depth bounds runaway
 // recursion. It returns false once yield does.
-func collectImagesFrom(d core.View, res *object.Dictionary, seen map[int]bool, depth int, yield func(ExtractedImage) bool) bool {
+//
+// An /XObject dictionary walked to the end is not walked again. Forms
+// commonly share one resource dictionary, and each form walked it again: n
+// forms sharing a dictionary of n entries were n² entries. Once a walk of a
+// dictionary has ended, every XObject in it is in seen, so another walk would
+// skip each entry and find nothing. A stream written in the dictionary rather
+// than referenced has no object number to be seen by, so a dictionary holding
+// one is walked each time, as before.
+//
+// A dictionary met again while a walk of it is under way, through a form it
+// names, is walked again, as before: the nested walk reaches its remaining
+// entries first, and in the order they come. Every walk under way is on the
+// stack, which the depth bound holds to 17 levels, so a dictionary is walked
+// at most 17 times before one of its walks ends, and never after.
+func collectImagesFrom(d core.View, res *object.Dictionary, seen *visited, depth int, yield func(ExtractedImage) bool) bool {
 	if res == nil || depth > 16 {
 		return true
 	}
 	xobjs := d.ResolveDict(res.Get("XObject"))
 	if xobjs == nil {
+		return true
+	}
+	d.Charge(1)
+	if seen.dicts[xobjs] {
 		return true
 	}
 	for _, ref := range xobjs.All() {
@@ -362,10 +387,10 @@ func collectImagesFrom(d core.View, res *object.Dictionary, seen map[int]bool, d
 			continue
 		}
 		if num := object.RefNum(ref); num > 0 {
-			if seen[num] {
+			if seen.objs[num] {
 				continue
 			}
-			seen[num] = true
+			seen.objs[num] = true
 		}
 		switch sub, _ := d.ResolveName(st.Dict.Get("Subtype")); sub {
 		case "Image":
@@ -378,7 +403,26 @@ func collectImagesFrom(d core.View, res *object.Dictionary, seen map[int]bool, d
 			}
 		}
 	}
+	if walkXObjectsOnce && !holdsDirectStream(xobjs) {
+		seen.dicts[xobjs] = true
+	}
 	return true
+}
+
+// walkXObjectsOnce is whether collectImagesFrom skips an /XObject dictionary
+// it has walked to the end. It is a variable so that a test can walk them
+// every time, as the oracle the memo must agree with.
+var walkXObjectsOnce = true
+
+// holdsDirectStream reports whether an /XObject dictionary has a stream
+// written in it rather than referenced.
+func holdsDirectStream(xobjs *object.Dictionary) bool {
+	for _, v := range xobjs.All() {
+		if _, ok := v.(*object.Stream); ok {
+			return true
+		}
+	}
+	return false
 }
 
 // extractImageHook, when set, runs at the start of each image's decode. It is
