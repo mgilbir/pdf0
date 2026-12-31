@@ -13,10 +13,14 @@ import (
 func TestNextMemoMatchesPlainSearch(t *testing.T) {
 	r := rand.New(rand.NewPCG(3, 4))
 	for trial := range 500 {
-		n := int64(1 + r.IntN(300))
+		n, every := int64(1+r.IntN(300)), 12
+		if trial%50 == 7 {
+			// Enough spans to split chunks and merge across them.
+			n, every = int64(10*spanChunk+r.IntN(20*spanChunk)), 2
+		}
 		data := make([]byte, n)
 		for i := range data {
-			if r.IntN(12) == 0 {
+			if r.IntN(every) == 0 {
 				data[i] = 'x'
 			} else {
 				data[i] = '.'
@@ -48,6 +52,9 @@ func TestNextMemoMatchesPlainSearch(t *testing.T) {
 			if trial%2 == 0 {
 				w = n // no window, as the endstream search asks
 			}
+			if trial%50 == 7 {
+				w = min(n, y+r.Int64N(24)) // small windows leave many spans
+			}
 			if got, want := m.find(y, w, search), plain(y, w); got != want {
 				t.Fatalf("trial %d (%q): find(%d, %d) = %d, the plain search %d", trial, data, y, w, got, want)
 			}
@@ -55,8 +62,17 @@ func TestNextMemoMatchesPlainSearch(t *testing.T) {
 		if searched > n {
 			t.Fatalf("trial %d: the searches covered %d bytes of a %d-byte buffer", trial, searched, n)
 		}
-		for i := 1; i < len(m.spans); i++ {
-			if p, s := m.spans[i-1], m.spans[i]; s.lo <= p.hi || !p.match && p.hi == s.lo {
+		if trial%50 == 7 && len(m.spans.chunks) < 2 {
+			t.Fatalf("trial %d: %d chunks; the trial is meant to split them", trial, len(m.spans.chunks))
+		}
+		for _, ch := range m.spans.chunks {
+			if len(ch) == 0 || len(ch) > 2*spanChunk {
+				t.Fatalf("trial %d: a chunk of %d spans", trial, len(ch))
+			}
+		}
+		spans := m.spans.all()
+		for i := 1; i < len(spans); i++ {
+			if p, s := spans[i-1], spans[i]; s.lo <= p.hi || !p.match && p.hi == s.lo {
 				t.Fatalf("trial %d: spans %v and %v overlap or were not merged", trial, p, s)
 			}
 		}

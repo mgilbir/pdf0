@@ -284,7 +284,7 @@ func (p *Parser) ParseObject() (object.Object, error) {
 
 	case TokenName:
 		p.consumeToken()
-		return object.Name(tok.Value), nil
+		return object.Name(p.lexer.nameString(tok)), nil
 
 	case TokenArrayStart:
 		return p.parseArray()
@@ -356,14 +356,14 @@ func (p *Parser) parseIntegerOrRef(tok Token) (object.Object, error) {
 // survives; a conforming file never contains one) rather than failing the
 // object around it (audit C117).
 func (p *Parser) toInteger(tok Token) (object.Object, error) {
-	val, err := strconv.ParseInt(string(tok.Value), 10, 64)
+	val, err := p.lexer.parseInt(tok)
 	if err == nil {
 		return object.Integer(val), nil
 	}
 	if errors.Is(err, strconv.ErrRange) {
 		return p.toReal(tok)
 	}
-	return nil, fmt.Errorf("invalid integer %q at offset %d: %w", tok.Value, tok.Offset, err)
+	return nil, fmt.Errorf("invalid integer %s at offset %d: %w", quoteToken(tok.Value), tok.Offset, err)
 }
 
 // toReal converts a real (or out-of-range integer) token. A value beyond the
@@ -371,9 +371,9 @@ func (p *Parser) toInteger(tok Token) (object.Object, error) {
 // infinity is not a PDF number and could not be written back — and one below
 // its precision rounds toward zero, as strconv does (audit C117).
 func (p *Parser) toReal(tok Token) (object.Object, error) {
-	val, _, ok := ParseNumber(tok.Value)
+	val, ok := p.lexer.parseNumber(tok)
 	if !ok {
-		return nil, fmt.Errorf("invalid real %q at offset %d", tok.Value, tok.Offset)
+		return nil, fmt.Errorf("invalid real %s at offset %d", quoteToken(tok.Value), tok.Offset)
 	}
 	return object.Real(val), nil
 }
@@ -392,9 +392,21 @@ func (p *Parser) toReal(tok Token) (object.Object, error) {
 // reference ("N G R") passes math.MaxInt: a reference to an object that cannot
 // exist is harmless, and refusing it would fail the whole containing object.
 func (p *Parser) toObjectNumber(tok Token, max int, what string) (int, error) {
-	val, err := strconv.Atoi(string(tok.Value))
+	var val int
+	var err error
+	if len(tok.Value) <= longToken {
+		val, err = strconv.Atoi(string(tok.Value))
+	} else {
+		// A long token costs its length once, not once per parse.
+		var v int64
+		v, err = p.lexer.parseInt(tok)
+		if err == nil && (v < math.MinInt || v > math.MaxInt) {
+			err = numErr("Atoi", tok.Value, strconv.ErrRange)
+		}
+		val = int(v)
+	}
 	if err != nil {
-		return 0, fmt.Errorf("invalid %s number %q at offset %d: %w", what, tok.Value, tok.Offset, err)
+		return 0, fmt.Errorf("invalid %s number %s at offset %d: %w", what, quoteToken(tok.Value), tok.Offset, err)
 	}
 	if val < 0 {
 		return 0, fmt.Errorf("negative %s number %d at offset %d", what, val, tok.Offset)
@@ -425,7 +437,7 @@ func (p *Parser) IntegerObjectValue() (int64, bool) {
 		toks[2].Type != TokenObj || toks[3].Type != TokenInteger {
 		return 0, false
 	}
-	n, err := strconv.ParseInt(string(toks[3].Value), 10, 64)
+	n, err := p.lexer.parseInt(toks[3])
 	if err != nil || n < 0 {
 		return 0, false
 	}
@@ -481,7 +493,7 @@ func (p *Parser) parseDictOrStream() (object.Object, error) {
 			return nil, fmt.Errorf("expected name key in dictionary, got %v at offset %d", tok.Type, tok.Offset)
 		}
 		p.consumeToken()
-		key := object.Name(tok.Value)
+		key := object.Name(p.lexer.nameString(tok))
 		// A key is an entry of its own: the key, the value slot and the
 		// dictionary's index entry for it.
 		if p.Budget != nil && !p.charge(len(tok.Value)) {

@@ -71,11 +71,38 @@ func ParseNumber(b []byte) (v float64, isInt bool, ok bool) {
 	if err != nil && !errors.Is(err, strconv.ErrRange) {
 		return 0, false, false // unreachable: the grammar was checked above
 	}
+	return finite(f), points == 0, true
+}
+
+// finite is f with an infinity, which strconv returns for a value beyond the
+// range of float64, replaced by the largest finite value of its sign.
+func finite(f float64) float64 {
 	switch {
 	case math.IsInf(f, 1):
-		f = math.MaxFloat64
+		return math.MaxFloat64
 	case math.IsInf(f, -1):
-		f = -math.MaxFloat64
+		return -math.MaxFloat64
 	}
-	return f, points == 0, true
+	return f
+}
+
+// scaledDecimal is the float64 nearest to 0.d1d2d3... × 10^exp, d the
+// decimal digits given, negative when neg, made finite as ParseNumber makes
+// its values; false only if digits are not digits. It is how the lexer converts a number too long to hand to
+// ParseNumber whole (Lexer.parseNumber): digits are its significant digits, as
+// many as strconv reads, and a 1 standing for any nonzero digit after them.
+func scaledDecimal(neg bool, digits []byte, exp int64) (float64, bool) {
+	buf := make([]byte, 0, len(digits)+32)
+	if neg {
+		buf = append(buf, '-')
+	}
+	buf = append(buf, '0', '.')
+	buf = append(buf, digits...)
+	buf = append(buf, 'e')
+	buf = strconv.AppendInt(buf, exp, 10)
+	f, err := strconv.ParseFloat(string(buf), 64)
+	if err != nil && !errors.Is(err, strconv.ErrRange) {
+		return 0, false // unreachable: buf is well formed
+	}
+	return finite(f), true
 }

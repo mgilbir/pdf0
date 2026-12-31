@@ -645,18 +645,28 @@ func (doc *Document) loadObjectsFromXref(cancel core.Canceler, data []byte, size
 	// can over-read pathologically when binary data ends in a non-whitespace
 	// byte (see parseStream). A fresh parser with no resolver is used so a
 	// length object cannot itself trigger recursive length resolution.
+	//
+	// The answer depends only on the entry, so it is kept per object number:
+	// many streams can name one length object. The length lexer is one for
+	// every lookup, apart from the object lexer, which is mid-object when the
+	// lookup is made.
+	lenLexer := syntax.NewLexer(data)
+	type length struct {
+		n  int64
+		ok bool
+	}
+	lengths := make(map[int]length)
 	resolveLen := func(ref object.IndirectRef) (int64, bool) {
-		ent, ok := xrefTable.Entries[ref.Number]
-		if !ok || ent.Compressed {
-			return 0, false
+		if l, ok := lengths[ref.Number]; ok {
+			return l.n, l.ok
 		}
-		lo := ent.Offset
-		if lo < 0 || lo >= size {
-			return 0, false
+		var l length
+		if ent, ok := xrefTable.Entries[ref.Number]; ok && !ent.Compressed && ent.Offset >= 0 && ent.Offset < size {
+			lenLexer.SetPosition(ent.Offset)
+			l.n, l.ok = syntax.NewParserFromLexer(lenLexer).IntegerObjectValue()
 		}
-		lx := syntax.NewLexer(data)
-		lx.SetPosition(lo)
-		return syntax.NewParserFromLexer(lx).IntegerObjectValue()
+		lengths[ref.Number] = l
+		return l.n, l.ok
 	}
 	// Objects are read in the order they sit in the file. Which object is
 	// read first then never depends on map order, nor does which error a
