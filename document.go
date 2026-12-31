@@ -2,9 +2,11 @@ package pdf0
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"fmt"
 	"io"
+	"slices"
 	"sort"
 	"strconv"
 
@@ -618,7 +620,14 @@ func (doc *Document) loadObjectsFromXref(cancel core.Canceler, data []byte, size
 	doc.source.ends = ends
 	streams := make(map[int64]streamFact)
 	doc.source.streams = streams
+	// One lexer serves every object, so that its memo of searches is shared
+	// across them: the end of a stream that has no endstream of its own is
+	// found once, not once per stream (syntax.nextMemo). Stream data points
+	// into data until the load ends, when copier gives each stream its bytes,
+	// one copy per run of streams whose data overlaps (syntax.StreamCopier).
 	lexer := syntax.NewLexer(data)
+	copier := &syntax.StreamCopier{}
+	defer copier.Copy()
 	// parsedByOffset caches the object parsed at each byte offset. A malformed
 	// cross-reference table can point many distinct object numbers at the same
 	// offset; parsing it once per number would re-materialize the object, and if
@@ -649,15 +658,26 @@ func (doc *Document) loadObjectsFromXref(cancel core.Canceler, data []byte, size
 		lx.SetPosition(lo)
 		return syntax.NewParserFromLexer(lx).IntegerObjectValue()
 	}
+	// Objects are read in the order they sit in the file. Which object is
+	// read first then never depends on map order, nor does which error a
+	// broken table reports, and the searches the lexer remembers are asked in
+	// order, which is the order its memo appends in at no cost.
+	nums := make([]int, 0, len(xrefTable.Entries))
 	for num, entry := range xrefTable.Entries {
+		if !entry.Compressed {
+			nums = append(nums, num)
+		}
+	}
+	slices.SortFunc(nums, func(a, b int) int {
+		return cmp.Or(cmp.Compare(xrefTable.Entries[a].Offset, xrefTable.Entries[b].Offset), cmp.Compare(a, b))
+	})
+	for _, num := range nums {
+		entry := xrefTable.Entries[num]
 		// Per object: the unit of work here is one object parse, which for a
 		// stream is bounded by the per-stream decode cap, so cancellation takes
 		// effect after at most one such parse.
 		if err := cancel.StopErr("reading PDF objects"); err != nil {
 			return err
-		}
-		if entry.Compressed {
-			continue
 		}
 		if num == 0 {
 			// Object number 0 is the free-list head (ISO 32000-1 7.5.4) and can
@@ -691,6 +711,7 @@ func (doc *Document) loadObjectsFromXref(cancel core.Canceler, data []byte, size
 		lexer.SetPosition(off)
 		parser := syntax.NewParserFromLexer(lexer)
 		parser.ResolveLength = resolveLen
+		parser.Streams = copier
 		iobj, err := parser.ParseIndirectObject()
 		if err != nil {
 			if lenient {

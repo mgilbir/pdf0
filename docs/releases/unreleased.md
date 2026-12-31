@@ -22,4 +22,18 @@ go run golang.org/x/exp/cmd/gorelease@latest -base=v0.9.1
 
 ## Added
 
+- `syntax.StreamCopier`, set as `Parser.Streams`, defers the copy of the
+  stream data a parser reads, so that streams whose data overlaps in the
+  source share one copy. `Read` uses it for every object it loads.
+
 ## Fixed
+
+- `Read` no longer takes time or memory in the square of the file when many
+  streams have a wrong `/Length` and no `endstream` of their own. Each such
+  stream searched to the end of the file, or to a distant `endstream` it then
+  copied everything up to: 100,000 streams without one took 108 s,
+  and 50,000 that all read to one `endstream` at the end of a 2 MB file needed
+  tens of gigabytes. The search now remembers what it found, so the file is
+  searched once, and streams whose data overlaps share one copy of it. What
+  each stream holds is unchanged. Objects are also read in file order, so a
+  broken cross-reference table reports the same error on every read.

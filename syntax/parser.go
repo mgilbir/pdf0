@@ -80,6 +80,14 @@ type Parser struct {
 	// Metering the decoded bytes instead let one container overshoot by five
 	// times what it was charged.
 	Budget *int64
+
+	// Streams, when non-nil, defers the copy of stream data: each stream the
+	// parser returns points into the source until Streams.Copy gives it its
+	// own bytes, shared with the streams whose data overlaps it. A caller that
+	// parses many objects of one source sets it, so that streams read past
+	// their own end into one another are copied once, not once each. See
+	// StreamCopier for what the caller must not do before Copy.
+	Streams *StreamCopier
 }
 
 // MaterialCost is what the parser charges Budget for one object: a
@@ -593,11 +601,8 @@ func (p *Parser) parseStream(dict *object.Dictionary, streamTok Token) (object.O
 	if length >= 0 {
 		kwAt = endstreamAfterWhitespace(p.lexer.data, pos+length)
 	}
-	if kwAt >= 0 {
-		endPos := pos + length
-		data = make([]byte, length)
-		copy(data, p.lexer.data[pos:endPos])
-	} else {
+	dataEnd := pos + length
+	if kwAt < 0 {
 		// Search for the endstream keyword. It must stand alone as a token —
 		// followed by a non-regular character or end of input — but must NOT be
 		// required to be preceded by whitespace: a stream's raw data may end in
@@ -607,12 +612,12 @@ func (p *Parser) parseStream(dict *object.Dictionary, streamTok Token) (object.O
 		// that follows binary data and slurp forward to a distant one — an
 		// O(n^2) over-read across many streams (a 55 MB file with streams
 		// sharing one wrong /Length expanded to 6.3 GB of stream data on read).
-		endPos := findEndstream(p.lexer.data, pos)
+		endPos := p.lexer.findEndstream(pos)
 		if endPos < 0 {
 			return nil, fmt.Errorf("could not find endstream marker")
 		}
 		// Remove trailing EOL before endstream
-		dataEnd := endPos
+		dataEnd = endPos
 		if dataEnd > pos && p.lexer.data[dataEnd-1] == '\n' {
 			dataEnd--
 			if dataEnd > pos && p.lexer.data[dataEnd-1] == '\r' {
@@ -621,9 +626,13 @@ func (p *Parser) parseStream(dict *object.Dictionary, streamTok Token) (object.O
 		} else if dataEnd > pos && p.lexer.data[dataEnd-1] == '\r' {
 			dataEnd--
 		}
+		kwAt = endPos
+	}
+	if p.Streams != nil {
+		data = p.lexer.data[pos:dataEnd:dataEnd]
+	} else {
 		data = make([]byte, dataEnd-pos)
 		copy(data, p.lexer.data[pos:dataEnd])
-		kwAt = endPos
 	}
 
 	// Consume exactly the keyword. It is located by the byte search above, not
@@ -632,7 +641,11 @@ func (p *Parser) parseStream(dict *object.Dictionary, streamTok Token) (object.O
 	// keyword (audit C120).
 	p.lexer.pos = kwAt + int64(len(endstreamKeyword))
 	p.end = p.lexer.pos
-	return object.NewStream(dict, data), nil
+	st := object.NewStream(dict, data)
+	if p.Streams != nil {
+		p.Streams.add(p.lexer.data, st, pos, dataEnd)
+	}
+	return st, nil
 }
 
 // FindDelimitedKeyword returns the offset of the first occurrence of keyword
@@ -765,18 +778,40 @@ func isEndstreamAt(data []byte, off int64) bool {
 // start that isEndstreamAt accepts, or -1. Like FindDelimitedKeyword with no
 // leading-whitespace requirement — a stream's raw data may end in any byte —
 // and it also accepts endobj directly after the keyword.
-func findEndstream(data []byte, start int64) int64 {
+//
+// The answer goes through the lexer's memo (see nextMemo). Searching afresh
+// for every stream is quadratic in the file when many streams have no
+// endstream of their own, or share one far away: each search runs to the end
+// of the file, or to the same distant keyword. With the memo every byte is
+// searched once, however many streams ask.
+func (l *Lexer) findEndstream(start int64) int64 {
+	if start < 0 || start >= l.size {
+		return -1
+	}
+	return l.memos().endstream.find(start, l.size, l.searchEndstream)
+}
+
+// searchEndstream returns the offset of the first endstream keyword that
+// isEndstreamAt accepts and that starts in [from, limit), or -1. It reads up
+// to the end of a keyword that starts just before limit, and past that only
+// what isEndstreamAt looks at.
+func (l *Lexer) searchEndstream(from, limit int64) int64 {
+	data := l.data
+	start := from
 	marker := []byte(endstreamKeyword)
-	for from := start; from >= 0 && from < int64(len(data)); {
-		idx := bytes.Index(data[from:], marker)
+	end := min(limit+int64(len(marker))-1, int64(len(data)))
+	for from < limit {
+		idx := bytes.Index(data[from:end], marker)
 		if idx < 0 {
-			return -1
+			break
 		}
 		at := from + int64(idx)
 		if isEndstreamAt(data, at) {
+			l.searched += at - start
 			return at
 		}
 		from = at + 1
 	}
+	l.searched += limit - start
 	return -1
 }
