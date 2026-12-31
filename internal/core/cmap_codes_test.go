@@ -1,11 +1,13 @@
 package core
 
 import (
+	"bytes"
 	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/mgilbir/pdf0/object"
@@ -197,6 +199,96 @@ func TestPredefinedCodespacesMatchAdobe(t *testing.T) {
 		}
 		if got := read(name, 0); fmt.Sprint(got) != fmt.Sprint(want) {
 			t.Errorf("%s: Adobe's codespace is %v, the table has %v", name, got, want)
+		}
+	}
+}
+
+// codespaceCMap is a CMap program of n codespace ranges: n-1 four-byte ranges
+// of one code each, <01000000>, <01000002>, …, then <0000>-<00FF>. With
+// refused, it also maps a range past maxCMapRangeSpan, which LoadCMap refuses
+// whatever its codespace.
+func codespaceCMap(n int, refused bool) string {
+	var b strings.Builder
+	b.WriteString("/CIDInit /ProcSet findresource begin 12 dict begin begincmap\n")
+	for k := 0; k < n-1; k++ {
+		if k%100 == 0 {
+			b.WriteString(fmt.Sprintf("%d begincodespacerange\n", min(100, n-1-k)))
+		}
+		fmt.Fprintf(&b, "<%08X> <%08X>\n", 0x01000000+2*k, 0x01000000+2*k)
+		if k%100 == 99 || k == n-2 {
+			b.WriteString("endcodespacerange\n")
+		}
+	}
+	b.WriteString("1 begincodespacerange <0000> <00FF> endcodespacerange\n")
+	b.WriteString("1 begincidrange <0000> <00FF> 0 endcidrange\n")
+	if refused {
+		b.WriteString("1 begincidrange <00000000> <FFFFFFFF> 1 endcidrange\n")
+	}
+	b.WriteString("endcmap\n")
+	return b.String()
+}
+
+// A CMap's codespace ranges are consulted for every code a string is cut
+// into, so both readers of them hold a CMap to maxCodespaceRanges: LoadCMap,
+// and LoadFontCodes when LoadCMap has refused the CMap for its mappings.
+// Neither held the other's bound, and a CMap of 65,536 ranges cut each code
+// through all of them.
+func TestFontCodesBoundTheCodespace(t *testing.T) {
+	for _, refused := range []bool{false, true} {
+		for _, n := range []int{maxCodespaceRanges, maxCodespaceRanges + 1} {
+			name := fmt.Sprintf("%d ranges, mappings refused %v", n, refused)
+			st := object.NewStream(&object.Dictionary{}, []byte(codespaceCMap(n, refused)))
+			v, f := fontView(object.IndirectRef{Number: 2}, st)
+			_, r := LoadCMap(v, f)
+			if wantOK := n <= maxCodespaceRanges && !refused; (r == ReasonOK) != wantOK || (!wantOK && r != ReasonLimit) {
+				t.Errorf("%s: LoadCMap = %v, want OK %v (else ReasonLimit)", name, r, wantOK)
+			}
+			v, f = fontView(object.IndirectRef{Number: 2}, st)
+			fc, ok := LoadFontCodes(v, f)
+			if ok != (n <= maxCodespaceRanges) {
+				t.Errorf("%s: LoadFontCodes ok = %v", name, ok)
+				continue
+			}
+			if !ok {
+				continue
+			}
+			s := []byte{0x00, 0x24, 0x01, 0x00, 0x00, 0x02, 0x01, 0x00, 0x00, 0x01}
+			if got := codeLengths(fc.Codes(s)); fmt.Sprint(got) != "[2 4 4]" {
+				t.Errorf("%s: cut % X into %v, want [2 4 4]", name, s, got)
+			}
+		}
+	}
+}
+
+// Every cutter LoadFontCodes returns charges the run's work meter for what it
+// cuts, as LoadCMap's CMap does: the fallback for a refused CMap was charged
+// nowhere, and its 65,536 ranges took 40 seconds under a budget that would
+// have stopped them.
+func TestFontCodesChargeTheRun(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		enc  object.Object
+		st   *object.Stream
+	}{
+		{"Identity-H", object.Name("Identity-H"), nil},
+		{"predefined", object.Name("90ms-RKSJ-H"), nil},
+		{"embedded", object.IndirectRef{Number: 2}, object.NewStream(&object.Dictionary{}, []byte(codespaceCMap(8, false)))},
+		{"embedded, refused", object.IndirectRef{Number: 2}, object.NewStream(&object.Dictionary{}, []byte(codespaceCMap(8, true)))},
+	} {
+		v, f := fontView(c.enc, c.st)
+		var cancel Canceler
+		v.Run, cancel = NewMeteredRun(&Recorder{}, 1<<40, Canceler{})
+		v.Cancel = cancel
+		fc, ok := LoadFontCodes(v, f)
+		if !ok {
+			t.Fatalf("%s: no code cutter", c.name)
+		}
+		s := bytes.Repeat([]byte{0x00, 0x24}, 1<<16)
+		before := v.Run.Meter.Used()
+		fc.Codes(s)
+		// At least the bytes cut, at the scanning rate.
+		if got := v.Run.Meter.Used() - before; got < int64(len(s)/scanBytesPerUnit) {
+			t.Errorf("%s: cutting %d bytes charged %d units", c.name, len(s), got)
 		}
 	}
 }
