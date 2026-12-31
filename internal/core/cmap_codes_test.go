@@ -115,6 +115,40 @@ func TestFontCodesFromAnEmbeddedCMapOverAPredefinedOne(t *testing.T) {
 	}
 }
 
+// The cutter LoadFontCodes returns records no skip, and the CMap LoadCMap
+// returns does, the first time a check meets a code left to a CMap not
+// carried. Both are the run's one parse of the font's CMap. The cutter used to
+// be that CMap with its report taken out, so a check that asked LoadCMap after
+// text had been cut, in the same run, skipped the code and said nothing.
+func TestFontCodesLeaveLoadCMapsReport(t *testing.T) {
+	src := "/CIDInit /ProcSet findresource begin 12 dict begin begincmap\n" +
+		"/90ms-RKSJ-H usecmap\n" +
+		"1 begincodespacerange <F040> <F9FC> endcodespacerange\n" +
+		"1 begincidrange <F040> <F9FC> 8000 endcidrange\nendcmap\n"
+	st := object.NewStream(&object.Dictionary{}, []byte(src))
+	v, f := fontView(object.IndirectRef{Number: 2}, st)
+	v.Run = NewRun(&Recorder{})
+	left := []byte{0x88, 0x9F} // in 90ms-RKSJ-H's codespace, mapped only there
+	fc, ok := LoadFontCodes(v, f)
+	if !ok {
+		t.Fatal("no code cutter")
+	}
+	fc.Codes(left)
+	if tr := v.Run.Trips.Snapshot(); len(tr) != 0 {
+		t.Fatalf("cutting codes recorded %v", tr)
+	}
+	c, r := LoadCMap(v, f)
+	if r != ReasonOK {
+		t.Fatalf("LoadCMap = %v, want the CMap", r)
+	}
+	if codes := c.Decode(left); len(codes) != 1 || !codes[0].Unknown {
+		t.Fatalf("Decode = %+v, want one code left to the predefined CMap", codes)
+	}
+	if tr := v.Run.Trips.Snapshot(); len(tr) == 0 {
+		t.Error("a check met a code left to a CMap not carried, and the skip was not recorded")
+	}
+}
+
 // An embedded CMap LoadCMap refuses (here, a range past the expansion bound)
 // still cuts codes: its own codespace, plus that of the predefined CMap it
 // defers to.
