@@ -64,8 +64,12 @@ func LoadFontCodes(doc View, fontDict *object.Dictionary) (FontCodes, bool) {
 		return FontCodes{cmap: &CMap{codespace: ranges, cancel: doc.Cancel}, unicode: uni}, true
 	case *object.Stream:
 		if c, r := LoadCMap(doc, fontDict); r == ReasonOK {
-			c.onUnknown = nil
-			return FontCodes{cmap: c}, true
+			// A copy without the report: c is the run's memoised CMap, and
+			// the checks that ask LoadCMap for it after this must still
+			// record the skip when they meet a code it leaves to its base.
+			cut := *c
+			cut.onUnknown = nil
+			return FontCodes{cmap: &cut}, true
 		}
 		// Through the same producer: a declined decode is recorded there.
 		data, r := doc.Content(e)
