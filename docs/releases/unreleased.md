@@ -26,7 +26,11 @@ go run golang.org/x/exp/cmd/gorelease@latest -base=v0.9.1
   time.
 - A `syntax.Lexer` that reads a name or hex string longer than 64 bytes at an
   offset it has read before returns the same `Token.Value` slice as the first
-  time. A token's value was never meant to be modified; now it must not be.
+  time, and the value of a literal string that starts inside a longer one it
+  has read is a stretch of that one's decoded bytes. Such a value's capacity
+  ends with it, so an append to it copies, but a token's value, never meant to
+  be modified, now must not be. The `object.String` values `Read` builds
+  share bytes in the same way.
 
 ## Added
 
@@ -66,3 +70,12 @@ go run golang.org/x/exp/cmd/gorelease@latest -base=v0.9.1
   the same result to the bit, and an object stream's objects are parsed
   through one lexer. Indirect `/Length` values are also resolved once per
   length object.
+- `Read` no longer takes time and memory in the square of the file when the
+  parses it makes from many offsets each open a literal string that runs on
+  over the ones after it: one that never closes, as after every "trailer" of
+  a file of "trailer(" lines, or nested ones that each close far away. Each
+  parse decoded its string to its end and kept it when its object parsed:
+  8,000 such objects took 1.2 GB, and 200,000 ran past 30 s. A literal string
+  longer than 256 bytes is now read once, and a string that starts inside it
+  is answered from that reading, its value a stretch of the same decoded
+  bytes; strings are decoded exactly as before.

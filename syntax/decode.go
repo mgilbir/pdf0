@@ -22,7 +22,8 @@ import (
 // string whose '(' is at data[i], and whether one was found. An unterminated
 // string ends at len(data).
 func LiteralStringEnd(data []byte, i int) (end int, terminated bool) {
-	return scanLiteral(data, i, nil)
+	end, terminated, _ = scanLiteral(data, i, nil, len(data))
+	return end, terminated
 }
 
 // DecodeLiteralString decodes the literal string whose '(' is at data[i],
@@ -37,79 +38,117 @@ func LiteralStringEnd(data []byte, i int) (end int, terminated bool) {
 // no escape.
 func DecodeLiteralString(data []byte, i int) (value []byte, end int, terminated bool) {
 	out := make([]byte, 0, 16)
-	end, terminated = scanLiteral(data, i, &out)
+	end, terminated, _ = scanLiteral(data, i, &out, len(data))
 	return out, end, terminated
+}
+
+// literalSpecial marks the bytes that literalChar does more with than stand
+// for themselves; every other byte of a literal string's body is a character
+// of its own that contributes itself and leaves the depth alone.
+var literalSpecial = [256]bool{'(': true, ')': true, '\\': true, '\r': true}
+
+// literalChar reads the character of a literal string's body that starts at
+// data[i], i < len(data): next is the index after it, it contributes the byte
+// b when emits, and depth is +1 for an unescaped '(' and -1 for an unescaped
+// ')'. It is the one definition of literal-string syntax: scanLiteral decodes
+// with it, and so does the index of the strings a Lexer has read
+// (litregion.go), so that the two can never disagree.
+//
+// The ')' that closes the string is a character like any other here: whether
+// it closes the string depends on the depth, which is the caller's.
+func literalChar(data []byte, i int) (next int, b byte, emits bool, depth int) {
+	n := len(data)
+	c := data[i]
+	i++
+	switch c {
+	case '(':
+		return i, '(', true, 1
+	case ')':
+		return i, ')', true, -1
+	case '\r':
+		if i < n && data[i] == '\n' {
+			i++
+		}
+		return i, '\n', true, 0
+	case '\\':
+		if i >= n {
+			return n, 0, false, 0
+		}
+		e := data[i]
+		i++
+		switch e {
+		case 'n':
+			return i, '\n', true, 0
+		case 'r':
+			return i, '\r', true, 0
+		case 't':
+			return i, '\t', true, 0
+		case 'b':
+			return i, '\b', true, 0
+		case 'f':
+			return i, '\f', true, 0
+		case '\r': // line continuation: \<CR> or \<CR><LF>
+			if i < n && data[i] == '\n' {
+				i++
+			}
+			return i, 0, false, 0
+		case '\n': // line continuation: \<LF>
+			return i, 0, false, 0
+		}
+		if e >= '0' && e <= '7' {
+			v := int(e - '0')
+			for k := 0; k < 2 && i < n && data[i] >= '0' && data[i] <= '7'; k++ {
+				v = v<<3 | int(data[i]-'0')
+				i++
+			}
+			return i, byte(v), true, 0
+		}
+		return i, e, true, 0 // \( \) \\ and any unknown escape: the byte itself
+	}
+	return i, c, true, 0
 }
 
 // scanLiteral is LiteralStringEnd and DecodeLiteralString: the one walk over a
 // literal string, collecting its value into *out when out is non-nil, so that
-// finding where a string ends and decoding it can never disagree.
-func scanLiteral(data []byte, i int, out *[]byte) (int, bool) {
+// finding where a string ends and decoding it can never disagree. It gives up
+// once it has read more than limit bytes past the '(' without the string
+// ending, reporting within false; the Lexer reads a long string through its
+// index instead (litregion.go).
+func scanLiteral(data []byte, i int, out *[]byte, limit int) (end int, terminated, within bool) {
 	n := len(data)
+	stop := n
+	if limit < n-i {
+		stop = i + 1 + limit
+	}
 	i++ // '('
 	depth := 1
-	emit := func(b byte) {
-		if out != nil {
+	for i < n {
+		if i >= stop {
+			return i, false, false
+		}
+		// A run of bytes that each stand for themselves.
+		j := i
+		for j < stop && !literalSpecial[data[j]] {
+			j++
+		}
+		if j > i {
+			if out != nil {
+				*out = append(*out, data[i:j]...)
+			}
+			i = j
+			continue
+		}
+		next, b, emits, d := literalChar(data, i)
+		depth += d
+		if depth == 0 {
+			return next, true, true
+		}
+		if emits && out != nil {
 			*out = append(*out, b)
 		}
+		i = next
 	}
-	for i < n {
-		c := data[i]
-		i++
-		switch c {
-		case '(':
-			depth++
-			emit('(')
-		case ')':
-			depth--
-			if depth == 0 {
-				return i, true
-			}
-			emit(')')
-		case '\r':
-			if i < n && data[i] == '\n' {
-				i++
-			}
-			emit('\n')
-		case '\\':
-			if i >= n {
-				return n, false
-			}
-			e := data[i]
-			i++
-			switch e {
-			case 'n':
-				emit('\n')
-			case 'r':
-				emit('\r')
-			case 't':
-				emit('\t')
-			case 'b':
-				emit('\b')
-			case 'f':
-				emit('\f')
-			case '\r': // line continuation: \<CR> or \<CR><LF>
-				if i < n && data[i] == '\n' {
-					i++
-				}
-			case '\n': // line continuation: \<LF>
-			default:
-				if e >= '0' && e <= '7' {
-					v := int(e - '0')
-					for k := 0; k < 2 && i < n && data[i] >= '0' && data[i] <= '7'; k++ {
-						v = v<<3 | int(data[i]-'0')
-						i++
-					}
-					emit(byte(v))
-				} else {
-					emit(e) // \( \) \\ and any unknown escape: the byte itself
-				}
-			}
-		default:
-			emit(c)
-		}
-	}
-	return n, false
+	return n, false, true
 }
 
 // DecodeHexString decodes the body of a hexadecimal string — the bytes between
