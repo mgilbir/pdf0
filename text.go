@@ -217,7 +217,26 @@ type textRun struct {
 	// declined is the first content the page being extracted depends on that
 	// pdf0 declined to read, or nil. pageText resets it per page.
 	declined *declinedContent
+	// drawn holds the forms as drawn that extraction has run, silent memoizes
+	// silentForm per form as drawn, and analyzing holds the forms whose
+	// analysis is under way, which a form reached again through itself is
+	// not proven silent by.
+	drawn     map[formKey]bool
+	silent    map[formKey]bool
+	analyzing map[*object.Stream]bool
 }
+
+// formKey is a form XObject as drawn: its stream, and the resources its names
+// resolve in, which are the caller's when it has none of its own.
+type formKey struct {
+	st  *object.Stream
+	res *object.Dictionary
+}
+
+// skipSilentForms is whether extraction skips a form silentForm proves adds
+// nothing. It is a variable so that a test can extract with every form run,
+// as the oracle the skip must agree with.
+var skipSilentForms = true
 
 // declinedContent is content a page's text depends on that pdf0 declined to
 // read: over a size limit, in a filter it does not decode, or not decrypted
@@ -419,7 +438,9 @@ const minContentCharge = 64
 // extracted on the way down to this one and is cleared on the way back, so it
 // stops only a form that draws itself, directly or through others; depth
 // bounds nesting; and the run's content budget bounds the total, which a
-// fan-out of forms drawing forms would otherwise make exponential.
+// fan-out of forms drawing forms would otherwise make exponential. A form
+// silentForm proves adds nothing is skipped, which is what keeps a fan-out of
+// forms without text, the common case, from spending that budget.
 func (d *Document) extractContentText(run *textRun, res *object.Dictionary, content []byte, out *pageWriter, onPath map[*object.Stream]bool, depth int) {
 	if len(content) == 0 || depth > maxTextFormDepth {
 		return
@@ -551,24 +572,135 @@ func (d *Document) extractContentText(run *textRun, res *object.Dictionary, cont
 		case "Td", "TD", "T*":
 			out.newline()
 		case "Do":
-			if xobjs != nil && len(operands) >= 1 {
-				if st, ok := d.Resolve(xobjs.Get(object.Name(operands[len(operands)-1].Name))).(*object.Stream); ok {
-					if sub, _ := d.view().ResolveName(st.Dict.Get("Subtype")); sub == "Form" && !onPath[st] {
-						onPath[st] = true
-						formRes := d.ResolveDict(st.Dict.Get("Resources"))
-						if formRes == nil {
-							formRes = res // a form may draw with the calling context's resources
-						}
-						formData, r := d.view().Content(st)
-						run.decline(r, "the content of form XObject /"+operands[len(operands)-1].Name, st)
-						d.extractContentText(run, formRes, formData, out, onPath, depth+1)
-						delete(onPath, st)
-					}
+			if st, formRes, ok := d.textForm(xobjs, res, operands); ok && !onPath[st] {
+				// A form is run the first time it is drawn, as it always was:
+				// a proof is paid for only by the forms drawn again, so a
+				// form drawn once costs no more than before.
+				if skipSilentForms && run.drawnBefore(st, formRes) && d.silentForm(run, st, formRes, depth+1) {
+					break
 				}
+				onPath[st] = true
+				formData, r := d.view().Content(st)
+				run.decline(r, "the content of form XObject /"+operands[len(operands)-1].Name, st)
+				d.extractContentText(run, formRes, formData, out, onPath, depth+1)
+				delete(onPath, st)
 			}
 		}
 		operands = operands[:0]
 	}
+}
+
+// textForm is the form XObject a Do with these operands draws, given the
+// XObject dictionary and resources of the content it is in, and the resources
+// the form's names resolve in: its own, or the caller's when it has none. ok is
+// false when the Do draws no form.
+func (d *Document) textForm(xobjs, res *object.Dictionary, operands []core.ContentToken) (*object.Stream, *object.Dictionary, bool) {
+	if xobjs == nil || len(operands) < 1 {
+		return nil, nil, false
+	}
+	st, ok := d.Resolve(xobjs.Get(object.Name(operands[len(operands)-1].Name))).(*object.Stream)
+	if !ok {
+		return nil, nil, false
+	}
+	if sub, _ := d.view().ResolveName(st.Dict.Get("Subtype")); sub != "Form" {
+		return nil, nil, false
+	}
+	formRes := d.ResolveDict(st.Dict.Get("Resources"))
+	if formRes == nil {
+		formRes = res // a form may draw with the calling context's resources
+	}
+	return st, formRes, true
+}
+
+// drawnBefore reports whether extraction has drawn form st, its names resolved
+// in res, before in this run, and records that it has now.
+func (run *textRun) drawnBefore(st *object.Stream, res *object.Dictionary) bool {
+	k := formKey{st, res}
+	if run.drawn[k] {
+		return true
+	}
+	if run.drawn == nil {
+		run.drawn = map[formKey]bool{}
+	}
+	run.drawn[k] = true
+	return false
+}
+
+// silentForm reports whether drawing form st, its names resolved in res, is
+// proven to add nothing to the text, so that extraction can skip it. A form
+// drawn many times is otherwise extracted each time (see extractContentText):
+// fifteen levels of forms that each draw the next ten times, a square at the
+// bottom, are 10^14 runs, and one form of 17 MB of white space drawn five
+// hundred times is 8.5 GB of tokenizing, for no text at all.
+//
+// What a run of a form can add comes from a few operators: the ones that show
+// text (Tj, ', ", TJ) and move to a new line (Td, TD, T*), a BDC with an
+// /ActualText, and a Do of a form that adds something or whose content pdf0
+// declined to read, which makes the page's text incomplete. A form is silent
+// when none of these is in it or in any form it can reach. That is a property
+// of everything reachable, a superset of what any one run executes — a run is
+// cut short by the depth bound, by a form that draws itself, by a sequence
+// whose /ActualText covers what it draws — so it holds for every run, from
+// any page, in any state.
+//
+// Proving takes one tokenizing of each form as drawn, memoized for the
+// extraction, and extraction asks only from a form's second draw on. A form
+// reached again through itself, or past maxTextFormDepth, is not proven
+// silent: it is run, as it always was.
+func (d *Document) silentForm(run *textRun, st *object.Stream, res *object.Dictionary, depth int) bool {
+	k := formKey{st, res}
+	if s, ok := run.silent[k]; ok {
+		return s
+	}
+	if depth > maxTextFormDepth || run.analyzing[st] {
+		return false
+	}
+	if run.analyzing == nil {
+		run.analyzing = map[*object.Stream]bool{}
+		run.silent = map[formKey]bool{}
+	}
+	run.analyzing[st] = true
+	s := d.formAddsNothing(run, st, res, depth)
+	delete(run.analyzing, st)
+	run.silent[k] = s
+	return s
+}
+
+// formAddsNothing is silentForm's proof for one form, not memoized.
+func (d *Document) formAddsNothing(run *textRun, st *object.Stream, res *object.Dictionary, depth int) bool {
+	v := d.view()
+	data, r := v.Content(st)
+	if r.Declined() {
+		return false
+	}
+	v.Charge(minContentCharge)
+	var xobjs *object.Dictionary
+	if res != nil {
+		xobjs = d.ResolveDict(res.Get("XObject"))
+	}
+	var operands []core.ContentToken
+	for tk := range core.TokenizeContent(v.Cancel, data) {
+		if tk.Kind != core.KindOp {
+			operands = append(operands, tk)
+			continue
+		}
+		switch tk.Op {
+		case "Tj", "'", "\"", "TJ", "Td", "TD", "T*":
+			return false
+		case "BDC":
+			if _, ok := d.actualText(res, operands); ok {
+				return false
+			}
+		case "Do":
+			if child, childRes, ok := d.textForm(xobjs, res, operands); ok && !d.silentForm(run, child, childRes, depth+1) {
+				return false
+			}
+		}
+		operands = operands[:0]
+	}
+	// The tokenizing saw the whole form: a stop unwinds the run rather than
+	// end it early (Canceler.stopScan), and extraction always runs in a run.
+	return true
 }
 
 // actualText is the /ActualText of the marked-content sequence a BDC opens,

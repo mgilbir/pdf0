@@ -98,3 +98,11 @@ go run golang.org/x/exp/cmd/gorelease@latest -base=v0.9.1
   extraction falls back to for a refused CMap now holds the same bound of 256
   ranges that refused it, and every cutter charges the run's work meter for
   what it cuts.
+- Extracting text no longer spends its work budget, and seconds, on form
+  XObjects that show no text but are drawn many times: fifteen levels of
+  forms each drawing the next ten times ran a page out of its budget, and a
+  form of 17 MB of white space drawn 500 times took 6 s. A form proven to add
+  nothing to the text, itself and every form it can reach, is skipped when it
+  is drawn again; the proof reads each form once, and a form drawn once is
+  not read for it at all. Forms that show text are extracted each time they
+  are drawn, as before, and the text extracted is unchanged.
