@@ -420,6 +420,16 @@ allocation sized from an image's geometry; a refusal's `Note` names the
 `image-pixels` guard. The JBIG2 package constants are ceilings the budget
 cannot raise, not separate knobs. See [images.md](images.md#resource-budgets).
 
+The JBIG2 stream's work total also covers its integer decoding. A symbol
+dictionary or text region loops for as long as its data says (height classes,
+export runs, symbol instances), and an iteration can make no progress, as an
+empty height class or a zero-length export run does. Past the end of its data
+the arithmetic decoder, and the Huffman reader, go on yielding values for
+free, so such a loop never ended. Each of these loops now charges the integer
+decisions it takes, and the Huffman bits it reads past the end of the data
+(bits inside the data are paid for by the input), to the same total as the
+pixel work.
+
 The type-4 (PostScript calculator) work is in this list because of who calls it,
 not where it lives: `core.View.EvalFunction` is reached only from
 `images/imagecolor.go`'s tint-transform rendering, and the PDF/A tint-transform

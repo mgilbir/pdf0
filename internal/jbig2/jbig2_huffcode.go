@@ -149,6 +149,9 @@ func (d *jbig2Decoder) readSymbolDictHuff(seg jbSegment, r *jbReader, flags uint
 		grCx := make([]mqState, 1<<13)
 		hcHeight := 0
 		for len(newSyms) < int(numNew) {
+			if err := d.settle(h); err != nil {
+				return err
+			}
 			dh, _ := dhTable.decode(h)
 			hcHeight += dh
 			if hcHeight <= 0 || hcHeight > 1<<16 {
@@ -178,6 +181,9 @@ func (d *jbig2Decoder) readSymbolDictHuff(seg jbSegment, r *jbReader, flags uint
 	} else {
 		hcHeight := 0
 		for len(newSyms) < int(numNew) {
+			if err := d.settle(h); err != nil {
+				return err
+			}
 			dh, _ := dhTable.decode(h)
 			hcHeight += dh
 			if hcHeight <= 0 || hcHeight > 1<<16 {
@@ -249,6 +255,9 @@ func (d *jbig2Decoder) readSymbolDictHuff(seg jbSegment, r *jbReader, flags uint
 	exported := make([]*jbBitmap, 0, numEx)
 	cur, i := 0, 0
 	for i < len(all) && len(exported) < int(numEx) {
+		if err := d.settle(h); err != nil {
+			return err
+		}
 		runLen, ok := exTable.decode(h)
 		if !ok || runLen < 0 || i+runLen > len(all) {
 			return errJBIG2Unsupported
@@ -353,6 +362,9 @@ func (d *jbig2Decoder) decodeAggregateHuff(h *huffReader, cx []mqState, w, heigh
 		curS := firstS
 		first := true
 		for {
+			if err := d.settle(h); err != nil {
+				return nil, err
+			}
 			if !first {
 				ids, ok := dsTable.decode(h)
 				if !ok {
@@ -531,6 +543,9 @@ func (d *jbig2Decoder) readTextRegionHuff(seg jbSegment, r *jbReader, ri regionI
 		curS := firstS
 		first := true
 		for {
+			if err := d.settle(h); err != nil {
+				return err
+			}
 			if !first {
 				ids, ok := dsTable.decode(h)
 				if !ok {

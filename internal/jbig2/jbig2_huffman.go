@@ -12,6 +12,20 @@ package jbig2
 type huffReader struct {
 	data []byte
 	pos  int // bit offset
+	paid int // bits past the end of data already charged by unpaid
+}
+
+// unpaid returns the bits read past the end of the data since it was last
+// called. Every bit inside the data is paid for by the input; past the end
+// the reader yields zeros for free, and a loop that decodes them is work only a
+// budget bounds.
+func (h *huffReader) unpaid() int64 {
+	over := h.pos - 8*len(h.data) - h.paid
+	if over <= 0 {
+		return 0
+	}
+	h.paid += over
+	return int64(over)
 }
 
 func (h *huffReader) bit() int {
